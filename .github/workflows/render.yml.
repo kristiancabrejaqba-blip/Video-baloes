@@ -1,0 +1,64 @@
+name: Renderizar video
+on:
+  workflow_dispatch:
+
+jobs:
+  preparar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: unzip -q projeto.zip -d studio
+      - name: Sincronizar legendas com a voz
+        working-directory: studio
+        run: |
+          npm ci --no-audit --no-fund
+          pip install faster-whisper imageio-ffmpeg numpy
+          python scripts/align_pt.py public/audio/narracao.mp3 projects/final/roteiro.txt projects/final/words.json || echo "::warning::Alinhamento falhou; usando tempos aproximados"
+          npx tsx scripts/build-video.ts projects/final
+      - uses: actions/upload-artifact@v4
+        with: { name: timeline, path: studio/projects/final/final.json }
+
+  renderizar:
+    needs: preparar
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        parte: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: unzip -q projeto.zip -d studio
+      - uses: actions/download-artifact@v4
+        with: { name: timeline, path: studio/projects/final }
+      - name: Renderizar parte ${{ matrix.parte }}
+        working-directory: studio
+        run: |
+          npm ci --no-audit --no-fund
+          FAIXA=$(node -e 'const t=require("./projects/final/final.json").shots.shots.reduce((a,s)=>a+s.frames,0),n=20,i=${{ matrix.parte }};console.log(Math.floor(t*i/n)+"-"+(Math.floor(t*(i+1)/n)-1))')
+          npx remotion render src/index.ts Final parte.mp4 --props=projects/final/final.json --frames=$FAIXA --muted --gl=swangle --timeout=180000
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parte-${{ matrix.parte }}
+          path: studio/parte.mp4
+
+  juntar:
+    needs: renderizar
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -q projeto.zip -d studio
+      - uses: actions/download-artifact@v4
+        with: { pattern: parte-*, path: partes }
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          for i in $(seq 0 19); do echo "file 'partes/parte-$i/parte.mp4'"; done > lista.txt
+          ffmpeg -v error -f concat -safe 0 -i lista.txt -i studio/public/audio/narracao.mp3 -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k video_final.mp4
+      - uses: actions/upload-artifact@v4
+        with: { name: video-final, path: video_final.mp4 }
